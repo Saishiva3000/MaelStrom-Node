@@ -4,277 +4,286 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.time.Duration;
+import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
+@SuppressWarnings("unchecked")
 public class Main {
 
-    private final static ObjectMapper mapper = new ObjectMapper();
-    private final static ExecutorService executorService = Executors.newCachedThreadPool();
+    static final ObjectMapper mapper = new ObjectMapper();
+    static final ExecutorService pool = Executors.newCachedThreadPool();
+    static final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor();
+
     static final ConcurrentHashMap<String, CountDownLatch> gates = new ConcurrentHashMap<>();
-    static final ConcurrentHashMap<Integer,CompletableFuture<Map<String,Object>>> waiters = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<Integer, CompletableFuture<Map<String, Object>>> waiters = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<Integer,Pending > callbacks = new ConcurrentHashMap<>();
+
+    record Pending(Consumer<Map<String, Object>> callback,long timestamp){};
 
     static class Node {
-
         private String nodeId;
-        private String[] nodeIds;
-        private final AtomicInteger nextMessageId;
-        Object lock = new Object();
+        private List<String> nodeIds;
+        private final AtomicInteger nextMessageId = new AtomicInteger(0);
 
-        public Node() {
-            this.nextMessageId = new AtomicInteger(0);
-        }
-
-        public Node(String nodeId, String[] nodeIds) {
+        void initialize(String nodeId, List<String> nodeIds) {
             this.nodeId = nodeId;
             this.nodeIds = nodeIds;
-            this.nextMessageId = new AtomicInteger(0);
         }
 
-        public void  initialize(String nodeId,List<String> nodeIds){
-            this.nodeId = nodeId;
-            this.nodeIds = nodeIds.toArray(new String[0]);
+        int newId() {
+            return nextMessageId.getAndIncrement();
         }
 
-         void send(String dest, Map<String,Object> body) throws JsonProcessingException {
-            body.put("msg_id",this.nextMessageId.incrementAndGet());
-            ObjectMapper mapper = new ObjectMapper();
-            Map<String,Object> msg = new HashMap<>();
-            msg.put("src",nodeId);
-            msg.put("dest",dest);
-            msg.put("body",body);
-            String out = mapper.writeValueAsString(msg);
-            synchronized (lock){
-                System.out.println(out);
-                System.out.flush();
-            }
-        }
-        void error(int msgId,String src,String text,int code){
-            Map<String,Object> msg = new HashMap<>();
-            msg.put("type","error");
-            msg.put("code",code);
-            msg.put("text",text);
+        void send(int msgId, String dest, Map<String, Object> body) {
+            Map<String, Object> copy = new HashMap<>(body);
+            copy.put("msg_id", msgId);
+            Map<String, Object> msg = new HashMap<>();
+            msg.put("src", nodeId);
+            msg.put("dest", dest);
+            msg.put("body", copy);
             try {
-                reply(msgId,src,msg);
+                String out = mapper.writeValueAsString(msg);
+                synchronized (this) {
+                    System.out.println(out);
+                    System.out.flush();
+                }
             } catch (JsonProcessingException e) {
                 throw new RuntimeException(e);
             }
         }
 
-         void reply(int msgId,String dest,Map<String,Object> body ) throws JsonProcessingException {
-            body.put("in_reply_to",msgId);
-            send(dest,body);
+        void reply(int inReplyTo, String dest, Map<String, Object> body) {
+            Map<String, Object> copy = new HashMap<>(body);
+            copy.put("in_reply_to", inReplyTo);
+            send(newId(), dest, copy);
+        }
+
+        void error(int inReplyTo, String dest, int code, String text) {
+            reply(inReplyTo, dest, Map.of("type", "error", "code", code, "text", text));
         }
     }
 
+    static long backOffMs(int attempt,double base){
+        Random random = new Random();
+        double delay = base * Math.powExact(2,attempt);
+        int x = random.nextInt(0,100);
+        double jitter = base * x/100;
+        return (long) Math.min(delay+jitter,2000);
+    }
+
+
     public static void main(String[] args) throws IOException {
+        reaper.scheduleAtFixedRate(() -> reap(),500,500,TimeUnit.MILLISECONDS);
         Node node = new Node();
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
         String line;
-        while ((line= reader.readLine())!= null){
-            String msg = line.trim();
-            if(msg.isEmpty())continue;
-            if(!msg.startsWith("{")){
-                System.err.println("Skipping Malformed Line : "+ msg);
+        while ((line = reader.readLine()) != null) {
+            if (line.isBlank()) continue;
+            try {
+                handleMessage(mapper.readValue(line, Map.class), node);
+            } catch (JsonProcessingException e) {
+                System.err.println("Skipping malformed line: " + line);
+            } catch (RuntimeException e) {
+                System.err.println("Failed to handle: " + line + " because of " + e);
+            }
+        }
+        pool.shutdown();
+        reaper.shutdownNow();
+    }
+
+    private static int reap() {
+        int reaped = 0;
+        for (int key : callbacks.keySet()){
+            Pending pending = callbacks.get(key);
+            if(pending == null) continue;
+            if(Duration.ofNanos(System.nanoTime()).toSeconds()-  Duration.ofNanos(pending.timestamp()).toSeconds() < 2){
                 continue;
             }
-            Map<String,Object> json = mapper.readValue(msg,Map.class);
-            handleRequest(json,node);
-        }
-        executorService.shutdown();
-    }
-
-    @SuppressWarnings("unchecked")
-    static boolean validateMessage(Map<String,Object> msg){
-        if(msg.isEmpty())return false;
-
-        for (String tag : List.of("src","dest","body")){
-            if(!msg.containsKey(tag)){
-                return false;
+            pending = callbacks.remove(key);
+            if(pending != null){
+                reaped++;
+                 try {
+                     pending.callback().accept(null);
+                 }
+                 catch (RuntimeException e){
+                     System.err.println("Callback failed: " + e);
+                 }
             }
         }
-        Map<String,Object> body = (Map<String, Object>) msg.get("body");
-        if(!body.containsKey("type")){
-            return false;
-        }
-        if(!body.containsKey("msg_id")){
-            return false;
-        }
-        return true;
+        return reaped;
     }
 
-    static CountDownLatch gate(String key){
-        return gates.computeIfAbsent(key, k -> new CountDownLatch(1));
-    }
-
-    static void handleRequest(Map<String,Object> json,Node node) throws JsonProcessingException {
-        Map<String,Object> body = (Map<String,Object>) json.get("body");
-        if (body != null && body.containsKey("in_reply_to")) {
-            int id = ((Number) body.get("in_reply_to")).intValue();
-            CompletableFuture<Map<String,Object>> f = waiters.get(id);
-            if (f != null) f.complete(body);                 // null means it came too late: ignore it
+    static void handleMessage(Map<String, Object> json, Node node) {
+        if (!(json.get("src") instanceof String src) || !(json.get("body") instanceof Map<?, ?> rawBody)) {
+            System.err.println("Skipping message without src or body: " + json);
             return;
         }
-        if(isInitOrProxy(json)){
-            processRequest(json,node);
-        }else{
-            executorService.execute(()-> {
-                        try {
-                            processRequest(json,node);
-                        } catch (JsonProcessingException e) {
-                            throw new RuntimeException(e);
-                        }
-                    }
-            );
+        Map<String, Object> body = (Map<String, Object>) rawBody;
+
+        if (body.get("in_reply_to") instanceof Number id) {
+            handleReply(id.intValue(), body);
+            return;
+        }
+        if (!(body.get("msg_id") instanceof Number id)) {
+            System.err.println("Skipping request without msg_id: " + json);
+            return;
+        }
+        int msgId = id.intValue();
+        if (!(body.get("type") instanceof String type)) {
+            node.error(msgId, src, 12, "malformed request");
+            return;
         }
 
-    }
-
-    static int  sendRpc(Map<String,Object> body, Node node) throws JsonProcessingException{
-        String target = body.get("target").toString();
-        Map<String,Object> inner = (Map<String, Object>) body.get("inner");
-        inner.put("msg_id",node.nextMessageId.incrementAndGet());
-        Map<String,Object> request = new HashMap<>();
-        request.put("src",node.nodeId);
-        request.put("dest",target);
-        request.put("body",inner);
-        int msgId = (int) inner.get("msg_id");
-        String out = mapper.writeValueAsString(request);
-        CompletableFuture<Map<String,Object>> future = new CompletableFuture<>();
-        waiters.put(msgId,future);
-        synchronized (node.lock){
-            System.out.println(out);
-            System.out.flush();
-        }
-        return msgId;
-    }
-
-    @SuppressWarnings("unchecked")
-    static Map<String,Object> waitReply(int msgId) throws ExecutionException, InterruptedException {
-        try {
-            return waiters.get(msgId).get(1, TimeUnit.SECONDS);
-        } catch (TimeoutException e) {
-            return null;
-        }finally {
-            waiters.remove(msgId);
+        switch (type) {
+            case "init", "proxy", "relay", "batch_echo" -> handleRequest(type, msgId, src, body, node);
+            default -> pool.execute(() -> handleRequest(type, msgId, src, body, node));
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static boolean isInitOrProxy(Map<String, Object> json) {
-        Map<String,Object> body = (Map<String, Object>) json.get("body");
-        String type = body.get("type").toString();
-        return type.equals("init") || type.equals("proxy");
+    static void handleReply(int id, Map<String, Object> body) {
+        Main.Pending pending = callbacks.remove(id);
+        if (pending != null) {
+            pending.callback().accept(body);
+            return;
+        }
+        CompletableFuture<Map<String, Object>> box = waiters.get(id);
+        if (box != null) box.complete(body);
     }
 
-    @SuppressWarnings("unchecked")
-    static void processRequest(Map<String,Object> json,Node node) throws JsonProcessingException {
-        boolean validationCheck = validateMessage(json);
-        if(!validationCheck){
-            String src = json.get("src").toString();
-            Map<String,Object> body = new HashMap<>();
-            body.put("code",12);
-            body.put("type","error");
-            body.put("text","malformed request");
-            int messageId = Integer.parseInt(body.get("msg_id").toString());
-            try {
-                node.reply(messageId,src,body);
-            } catch (JsonProcessingException e) {
-                throw new RuntimeException(e);
+
+    static void handleRequest(String type, int msgId, String src, Map<String, Object> body, Node node) {
+        switch (type) {
+            case "init" -> {
+                node.initialize((String) body.get("node_id"), (List<String>) body.get("node_ids"));
+                node.reply(msgId, src, Map.of("type", "init_ok"));
             }
-            return;
-        }
-        String src = json.get("src").toString();
-        String dest = json.get("dest").toString();
-        Map<String,Object> body = (Map<String, Object>) json.get("body");
-        String type = body.get("type").toString();
-        int messageId = Integer.parseInt(body.get("msg_id").toString());
-        switch (type){
-            case "init":
-                String nodeId = body.get("node_id").toString();
-                List<String> nodeIds = (ArrayList<String>) body.get("node_ids");
-                node.initialize(nodeId,nodeIds);
-                Map<String,Object> responseBody = new HashMap<>();
-                responseBody.put("type","init_ok");
+            case "echo" -> node.reply(msgId, src, Map.of("type", "echo_ok", "echo", body.get("echo")));
+            case "wait" -> {
+                String key = (String) body.get("key");
                 try {
-                    node.reply(messageId,src,responseBody);
-                } catch (JsonProcessingException e) {
-                    throw new RuntimeException(e);
-                }
-                break;
-
-            case "echo":
-                String echoMsg = body.get("echo").toString();
-                Map<String,Object> echoBody = new HashMap<>();
-                echoBody.put("type","echo_ok");
-                echoBody.put("echo",echoMsg);
-                try {
-                    node.reply(messageId,src,echoBody);
-                } catch (JsonProcessingException e) {
-                    throw new RuntimeException(e);
-                }
-                break;
-            case "wait":
-                String waitKey = body.get("key").toString();
-                CountDownLatch latch = gate(waitKey);
-                try {
-                    latch.await();
+                    gate(key).await();
                 } catch (InterruptedException e) {
                     throw new RuntimeException(e);
                 }
-                Map<String,Object> waitBody = new HashMap<>();
-                waitBody.put("type","wait_ok");
-                waitBody.put("key",waitKey);
-                try {
-                    node.reply(messageId,src,waitBody);
-                } catch (JsonProcessingException e) {
-                    throw new RuntimeException(e);
+                node.reply(msgId, src, Map.of("type", "wait_ok", "key", key));
+            }
+            case "release" -> {
+                String key = (String) body.get("key");
+                gate(key).countDown();
+                node.reply(msgId, src, Map.of("type", "release_ok", "key", key));
+            }
+            case "proxy" -> proxy(msgId, src, body, node);
+            case "relay" -> relay(msgId, src, body, node);
+            case "batch_echo" -> batchEcho(msgId, src, body, node);
+            case "pending_count" -> node.reply(msgId,src,Map.of("type","pending_count_ok","count",callbacks.size()));
+            case "send_fire_forget" -> {
+                String target = (String) body.get("target");
+                Map<String,Object> payload = (Map<String, Object>) body.get("payload");
+                asyncRpc(node,target,payload,reply -> {});
+                node.reply(msgId,src,Map.of("type","send_fire_forget_ok","pending",1));
+            }
+            case "compute_backoff" -> {
+                int maxRetries = (int) body.get("max_retries");
+                double baseDelay = (double) body.get("base_delay");
+                long total = 0;
+                long[] schedule = new long[maxRetries];
+                for (int i=0;i<maxRetries;i++){
+                    schedule[i] = backOffMs(i,baseDelay*1000);
+                    total+=schedule[i];
                 }
-                break;
-            case "release":
-                String releaseKey = body.get("key").toString();
-                CountDownLatch releaseLatch = gate(releaseKey);
-                releaseLatch.countDown();
-                Map<String,Object> releaseBody = new HashMap<>();
-                releaseBody.put("type","release_ok");
-                releaseBody.put("key",releaseKey);
-                try {
-                    node.reply(messageId,src,releaseBody);
-                } catch (JsonProcessingException e) {
-                    throw new RuntimeException(e);
-                }
-                break;
-            case "proxy":
-                int msgId = sendRpc(body,node);
-                executorService.execute(() -> {
-                    Map<String,Object> proxyInnerResponse = null;
-                    try {
-                        proxyInnerResponse = waitReply(msgId);
-                    } catch (ExecutionException e) {
-                        throw new RuntimeException(e);
-                    } catch (InterruptedException e) {
-                        throw new RuntimeException(e);
-                    }
-                    if(proxyInnerResponse == null){
-                        node.error(messageId,src,"RPC Timeout",0);
-                        return;
-                    }
-                    Map<String,Object> proxyBody= new HashMap<>();
-                    proxyBody.put("type","proxy_ok");
-                    proxyBody.put("result",proxyInnerResponse);
-                    try {
-                        node.reply(messageId,src,proxyBody);
-                    } catch (JsonProcessingException e) {
-                        throw new RuntimeException(e);
-                    }
-                });
-                break;
+                node.reply(msgId,src,Map.of("type","compute_backoff_ok","schedule_ms",schedule,"total_ms",total,"retries",maxRetries));
+            }
+            case "backoff_relay" -> {
+
+            }
+            default -> node.error(msgId, src, 10, "unknown type: " + type);
         }
     }
 
+    static CountDownLatch gate(String key) {
+        return gates.computeIfAbsent(key, k -> new CountDownLatch(1));
+    }
+
+    static void proxy(int msgId, String src, Map<String, Object> body, Node node) {
+        int rpcId = sendRpc(node, (String) body.get("target"), (Map<String, Object>) body.get("inner"));
+        pool.execute(() -> {
+            Map<String, Object> reply = waitReply(rpcId, 1000);
+            if (reply == null) node.error(msgId, src, 0, "RPC timeout");
+            else node.reply(msgId, src, Map.of("type", "proxy_ok", "result", reply));
+        });
+    }
+
+    static void relay(int msgId, String src, Map<String, Object> body, Node node) {
+        int maxAttempts = 3;
+        String target = (String) body.get("target");
+        Map<String, Object> payload = (Map<String, Object>) body.get("payload");
+        int firstId = sendRpc(node, target, payload);
+        pool.execute(() -> {
+            int rpcId = firstId;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                Map<String, Object> reply = waitReply(rpcId, backOffMs(attempt,500));
+                if (reply != null) {
+                    node.reply(msgId, src, Map.of("type", "relay_ok", "attempts", attempt, "result", reply));
+                    return;
+                }
+                if (attempt < maxAttempts) rpcId = sendRpc(node, target, payload);
+            }
+            node.error(msgId, src, 0, "RPC failed after " + maxAttempts + " attempts");
+        });
+    }
+
+    static void batchEcho(int msgId, String src, Map<String, Object> body, Node node) {
+        List<Object> values = (List<Object>) body.get("values");
+        Object[] results = new Object[values.size()];
+        AtomicInteger left = new AtomicInteger(values.size());
+        AtomicBoolean failed = new AtomicBoolean(false);
+
+        if (values.isEmpty()) {
+            node.reply(msgId, src, Map.of("type", "batch_echo_ok", "results", List.of()));
+            return;
+        }
+        for (int i = 0; i < values.size(); i++) {
+            int position = i;
+            asyncRpc(node, node.nodeId, Map.of("type", "echo", "echo", values.get(i)), reply -> {
+                if(reply == null){
+                    if(failed.compareAndSet(false,true)) node.error(msgId,src,0,"RPC Timeout");
+                    return;
+                }
+                results[position] = reply.get("echo");
+                if (left.decrementAndGet() == 0) {
+                    node.reply(msgId, src, Map.of("type", "batch_echo_ok", "results", Arrays.asList(results)));
+                }
+            });
+        }
+    }
+
+    static int sendRpc(Node node, String target, Map<String, Object> body) {
+        int id = node.newId();
+        waiters.put(id, new CompletableFuture<>());
+        node.send(id, target, body);
+        return id;
+    }
+
+    static Map<String, Object> waitReply(int id, long timeoutMs) {
+        try {
+            return waiters.get(id).get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return null;
+        } catch (InterruptedException | ExecutionException e) {
+            throw new RuntimeException(e);
+        } finally {
+            waiters.remove(id);
+        }
+    }
+
+
+    static void asyncRpc(Node node, String target, Map<String, Object> body, Consumer<Map<String, Object>> callback) {
+        int id = node.newId();
+        callbacks.put(id, new Pending(callback,System.nanoTime()));
+        node.send(id, target, body);
+    }
 }
