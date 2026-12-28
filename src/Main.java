@@ -9,6 +9,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 @SuppressWarnings("unchecked")
@@ -198,7 +199,7 @@ public class Main {
                 node.reply(msgId,src,Map.of("type","compute_backoff_ok","schedule_ms",schedule,"total_ms",total,"retries",maxRetries));
             }
             case "backoff_relay" -> {
-
+                backOffRelay(msgId, src, body, node);
             }
             default -> node.error(msgId, src, 10, "unknown type: " + type);
         }
@@ -225,9 +226,31 @@ public class Main {
         pool.execute(() -> {
             int rpcId = firstId;
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-                Map<String, Object> reply = waitReply(rpcId, backOffMs(attempt,500));
+                Map<String, Object> reply = waitReply(rpcId,500);
                 if (reply != null) {
                     node.reply(msgId, src, Map.of("type", "relay_ok", "attempts", attempt, "result", reply));
+                    return;
+                }
+                if (attempt < maxAttempts) rpcId = sendRpc(node, target, payload);
+            }
+            node.error(msgId, src, 0, "RPC failed after " + maxAttempts + " attempts");
+        });
+    }
+
+    static void backOffRelay(int msgId, String src, Map<String, Object> body, Node node) {
+        int maxAttempts = 3;
+        String target = (String) body.get("target");
+        Map<String, Object> payload = (Map<String, Object>) body.get("payload");
+        int firstId = sendRpc(node, target, payload);
+        pool.execute(() -> {
+            int rpcId = firstId;
+            long totalMs = 0;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                long delay = backOffMs(attempt,500);
+                totalMs+= delay;
+                Map<String, Object> reply = waitReply(rpcId,delay);
+                if (reply != null) {
+                    node.reply(msgId, src, Map.of("type", "backoff_relay_ok", "attempts", attempt, "total_delay_ms", totalMs));
                     return;
                 }
                 if (attempt < maxAttempts) rpcId = sendRpc(node, target, payload);
