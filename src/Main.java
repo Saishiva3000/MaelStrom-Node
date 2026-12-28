@@ -17,6 +17,7 @@ public class Main {
     private final static ObjectMapper mapper = new ObjectMapper();
     private final static ExecutorService executorService = Executors.newCachedThreadPool();
     static final ConcurrentHashMap<String, CountDownLatch> gates = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<Integer,CompletableFuture<Map<String,Object>>> waiters = new ConcurrentHashMap<>();
 
     static class Node {
 
@@ -51,6 +52,17 @@ public class Main {
             synchronized (lock){
                 System.out.println(out);
                 System.out.flush();
+            }
+        }
+        void error(int msgId,String src,String text,int code){
+            Map<String,Object> msg = new HashMap<>();
+            msg.put("type","error");
+            msg.put("code",code);
+            msg.put("text",text);
+            try {
+                reply(msgId,src,msg);
+            } catch (JsonProcessingException e) {
+                throw new RuntimeException(e);
             }
         }
 
@@ -101,59 +113,67 @@ public class Main {
     }
 
     static void handleRequest(Map<String,Object> json,Node node) throws JsonProcessingException {
-        if(isInit(json)){
+        Map<String,Object> body = (Map<String,Object>) json.get("body");
+        if (body != null && body.containsKey("in_reply_to")) {
+            int id = ((Number) body.get("in_reply_to")).intValue();
+            CompletableFuture<Map<String,Object>> f = waiters.get(id);
+            if (f != null) f.complete(body);                 // null means it came too late: ignore it
+            return;
+        }
+        if(isInitOrProxy(json)){
             processRequest(json,node);
         }else{
             executorService.execute(()-> {
-                        processRequest(json,node);
+                        try {
+                            processRequest(json,node);
+                        } catch (JsonProcessingException e) {
+                            throw new RuntimeException(e);
+                        }
                     }
             );
         }
 
     }
 
-    static Map<String, Object> sendRpc(Map<String,Object> body, Node node, String src, String dest,int msgId){
+    static int  sendRpc(Map<String,Object> body, Node node) throws JsonProcessingException{
         String target = body.get("target").toString();
         Map<String,Object> inner = (Map<String, Object>) body.get("inner");
-        Node targetNode = new Node(target,node.nodeIds);
-        Future<Map<String,Object>> future = executorService.submit(() -> {
-            return processRequest(inner,targetNode,src,dest);
-        });
-
-        CountDownLatch door = gate(String.valueOf(msgId));
-        try {
-            door.await();
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+        inner.put("msg_id",node.nextMessageId.incrementAndGet());
+        Map<String,Object> request = new HashMap<>();
+        request.put("src",node.nodeId);
+        request.put("dest",target);
+        request.put("body",inner);
+        int msgId = (int) inner.get("msg_id");
+        String out = mapper.writeValueAsString(request);
+        CompletableFuture<Map<String,Object>> future = new CompletableFuture<>();
+        waiters.put(msgId,future);
+        synchronized (node.lock){
+            System.out.println(out);
+            System.out.flush();
         }
-        try {
-            Map<String,Object> proxyInnerResponse = future.get();
-            waitReply(proxyInnerResponse,msgId);
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
-        } catch (ExecutionException e) {
-            throw new RuntimeException(e);
-        }
-
-    }
-
-    static Map<String,Object> waitReply(Map<String,Object> body,int msgId){
-        String in_reply_to = body.get("in_reply_to").toString();
-        if(msgId == Integer.parseInt(in_reply_to)){
-            return body;
-        }
-
+        return msgId;
     }
 
     @SuppressWarnings("unchecked")
-    private static boolean isInit(Map<String, Object> json) {
+    static Map<String,Object> waitReply(int msgId) throws ExecutionException, InterruptedException {
+        try {
+            return waiters.get(msgId).get(1, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            return null;
+        }finally {
+            waiters.remove(msgId);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean isInitOrProxy(Map<String, Object> json) {
         Map<String,Object> body = (Map<String, Object>) json.get("body");
         String type = body.get("type").toString();
-        return type.equals("init");
+        return type.equals("init") || type.equals("proxy");
     }
 
     @SuppressWarnings("unchecked")
-    static void processRequest(Map<String,Object> json,Node node) {
+    static void processRequest(Map<String,Object> json,Node node) throws JsonProcessingException {
         boolean validationCheck = validateMessage(json);
         if(!validationCheck){
             String src = json.get("src").toString();
@@ -172,10 +192,6 @@ public class Main {
         String src = json.get("src").toString();
         String dest = json.get("dest").toString();
         Map<String,Object> body = (Map<String, Object>) json.get("body");
-        processRequest(body,node,src,dest);
-    }
-
-    static Map<String,Object> processRequest(Map<String,Object> body,Node node,String src,String dest){
         String type = body.get("type").toString();
         int messageId = Integer.parseInt(body.get("msg_id").toString());
         switch (type){
@@ -190,7 +206,7 @@ public class Main {
                 } catch (JsonProcessingException e) {
                     throw new RuntimeException(e);
                 }
-                return responseBody;
+                break;
 
             case "echo":
                 String echoMsg = body.get("echo").toString();
@@ -202,7 +218,7 @@ public class Main {
                 } catch (JsonProcessingException e) {
                     throw new RuntimeException(e);
                 }
-                return echoBody;
+                break;
             case "wait":
                 String waitKey = body.get("key").toString();
                 CountDownLatch latch = gate(waitKey);
@@ -219,7 +235,7 @@ public class Main {
                 } catch (JsonProcessingException e) {
                     throw new RuntimeException(e);
                 }
-                return waitBody;
+                break;
             case "release":
                 String releaseKey = body.get("key").toString();
                 CountDownLatch releaseLatch = gate(releaseKey);
@@ -232,21 +248,33 @@ public class Main {
                 } catch (JsonProcessingException e) {
                     throw new RuntimeException(e);
                 }
-                return releaseBody;
+                break;
             case "proxy":
-                Map<String,Object> proxyInnerResponse = sendRpc(body,node,src,dest,messageId);
-                Map<String,Object> proxyBody= new HashMap<>();
-                proxyBody.put("type","proxy_ok");
-                proxyBody.put("result",proxyInnerResponse);
-                try {
-                    node.reply(messageId,src,proxyBody);
-                } catch (JsonProcessingException e) {
-                    throw new RuntimeException(e);
-                }
-                return proxyBody;
+                int msgId = sendRpc(body,node);
+                executorService.execute(() -> {
+                    Map<String,Object> proxyInnerResponse = null;
+                    try {
+                        proxyInnerResponse = waitReply(msgId);
+                    } catch (ExecutionException e) {
+                        throw new RuntimeException(e);
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                    if(proxyInnerResponse == null){
+                        node.error(messageId,src,"RPC Timeout",0);
+                        return;
+                    }
+                    Map<String,Object> proxyBody= new HashMap<>();
+                    proxyBody.put("type","proxy_ok");
+                    proxyBody.put("result",proxyInnerResponse);
+                    try {
+                        node.reply(messageId,src,proxyBody);
+                    } catch (JsonProcessingException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                break;
         }
-        return null;
     }
-
 
 }
